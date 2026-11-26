@@ -1,7 +1,11 @@
 **Project Group #14**
+
 **Year** - Fall 2026
+
 **School** - Ontario Tech University
+
 **Course** - METE - 4100U Mechatronics Design
+
 **Grade Weight** - 70% 
 # Members
 - Olohigbe Uantioje (Lohi)
