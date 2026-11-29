@@ -31,23 +31,23 @@ int16_t gyroX, gyroY, gyroZ;
 int16_t tempRaw;
 
 const float gyro_scale = 65.5;
-const float yaw_sign = 1.0;
+const float yaw_sign = -1.0;
 float gX_bias = 0, gY_bias = 0, gZ_bias = 0;
 
 // ------------ Turn Setting ----------
 const float target_Angle = 90.0;
-const float angle_tol = 3.0;
+const float angle_tol = 2.0;
 const float break_lead = 9.0; // stop this many degrees early to allow for coasting
 const float tilt_limit = 5.0;
 const unsigned long settle_ms = 200;
 const float yaw_deadBand = 0.2;
-const unsigned long pulse_max = 150;
+const unsigned long pulse_max = 60;
 const unsigned long turn_timeOut = 2500;
 
 // ------------ Heading hold (driving straight) ----------
 const float heading_tol = 0.5; // degrees of drift allowed before correcting
 const float heading_kp = 8.0; // PWM added/removed per degree beyond tolerance
-const int max_corr = 60; //max PWM difference between the two sides
+const int max_corr = 160; //max PWM difference between the two sides
 
 float yaw = 0;
 bool tiltDetected = false;
@@ -63,8 +63,8 @@ const int IN2 = 8;
 const int IN3 = 9;
 const int IN4 = 11;
 
-const int avg_speed = 100;
-const int turn_speed = 90;
+const int avg_speed = 150;
+const int turn_speed = 120;
 const int corr_speed = 90;
 
 // ---------- Flash log ----------
@@ -293,16 +293,16 @@ float readFront() {
   return measureFront.RangeMilliMeter / 10.0;
 }
 float readRight() {
-  rights.rangingTest(&measureFront, false);
+  rights.rangingTest(&measureRight, false);
   if (measureRight.RangeStatus == 4) return 999;
 
   return measureRight.RangeMilliMeter / 10.0;
 }
 float readLeft() {
-  fronts.rangingTest(&measureFront, false);
-  if (measureFront.RangeStatus == 4) return 999;
+  fronts.rangingTest(&measureLeft, false);
+  if (measureLeft.RangeStatus == 4) return 999;
 
-  return measureFront.RangeMilliMeter / 10.0;
+  return measureLeft.RangeMilliMeter / 10.0;
 }
 
 // ------------- Forward driving ------------------
@@ -463,31 +463,6 @@ void setup() {
   lastMicros = micros();
   // sensorcheck(left_pin, left_address, lefts);
   // sensorcheck(right_pin, right_address, rights);
-}
-
-void step1() {
-  driveStraight(avg_speed);
-  unsigned long start = millis();
-
-  while (millis() - start < 3000) {
-    if (readMPU()) {
-      float tempC = (tempRaw / 340.0) + 36.53;
-
-      Serial.print("Accel (X,Y,Z): ");
-      Serial.print(accelX); Serial.print(", ");
-      Serial.print(accelY); Serial.print(", ");
-      Serial.print(accelZ);
-
-      Serial.print(" | Gyro (X,Y,Z): ");
-      Serial.print(gyroX); Serial.print(", ");
-      Serial.print(gyroY); Serial.print(", ");
-      Serial.print(gyroZ);
-
-      Serial.print(" | Temp: ");
-      Serial.print(tempC); Serial.println(" C");
-    }
-    delay(250);
-  }
 }
 
 void loop() {
