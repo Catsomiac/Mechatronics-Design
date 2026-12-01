@@ -4,7 +4,7 @@
 Servo myServo;  // create a servo object
             
 void setup() {
-  myServo.attach(9);   // attaches the servo on pin 9 to the servo object
+  myServo.attach(13);   // attaches the servo on pin 9 to the servo object
 }
 
 void OpenClaw()
