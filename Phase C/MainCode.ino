@@ -787,6 +787,7 @@ void returning() {
       delay(750);
       stop();
       deploy();
+      steps--;
       stages++;
     }
   }
