@@ -12,11 +12,11 @@ bool pickup = false;   // false = next deploy drops, true = next deploy picks up
 
 // ----------- Servo settings (TUNE: set to your hardware) ----------
 const int arm_pin     = 3;
-const int claw_pin    = 4;    // PLACEHOLDER: set to the pin your claw servo is wired to
-const int claw_open   = 90;   // PLACEHOLDER: claw open angle
-const int claw_closed = 20;   // PLACEHOLDER: claw closed angle
-const int arm_up       = 40;  // resting position
-const int arm_floor    = 180; // lowest arm position (passes the 3 cm platform height on the way down)
+const int claw_pin    = 13;
+const int claw_open   = 90;
+const int claw_closed = 20;
+const int arm_up       = 40; 
+const int arm_floor    = 180;
 
 // ------------- Enums (kept at the top so Arduino's auto-prototypes can see them) ----------
 enum Trigger {trig_front, trig_right, trig_left};
@@ -69,7 +69,7 @@ const float heading_kp = 8.0; // PWM added/removed per degree beyond tolerance
 const int max_corr = 60; //max PWM difference between the two sides
 
 // ------------ Centring between side walls ----------
-const float corridor_max = 30.0; // PLACEHOLDER: both sides must read below this (cm) to count as a corridor
+const float corridor_max = 30.0; // play around to get right value
 const float centre_start = 4.0;  // start correcting when one side is this much closer (cm) AND still closing in
 const float centre_stop  = 1.5;  // stop correcting once both sides are within this (cm)
 const float centre_kp    = 6.0;  // PWM per cm of offset
@@ -82,27 +82,15 @@ unsigned long lastMicros = 0;
 // --------- Maze -----------
 bool mazeIn = false;
 
-// Forward path through the maze. The 1st turn_around drops the package, the 2nd picks one up.
-//  0  turn_right   right gap: bottom entrance of the maze
-//  1  turn_right   skip the 1st right pocket, take the 2nd (drop-off pocket)
-//  2  turn_around  front wall: drop the package
-//  3  turn_left    drive straight across the entrance corridor (skip that left opening),
-//                  turn left into the retrieval pocket
-//  4  turn_around  front: pick up the package
 const int maze_turns = 5;
 TurnType Turn[maze_turns] = {turn_right, turn_right, turn_around, turn_left, turn_around};
 int      Skip[maze_turns] = {0,          1,          0,           1,         0};
 
-// Path out of the maze after the pickup
-//  0  turn_right  front wall at the top of the retrieval pocket's row
-//  1  turn_right  right gap: back down the entrance corridor
-//  2  turn_left   front wall outside the maze entrance, then head back toward the ramp
 const int return_turns = 3;
 TurnType Return[return_turns]      = {turn_right, turn_right, turn_left};
 Side     ReturnWatch[return_turns] = {side_none,  side_right, side_none};
 
-// After a side opening is detected, drive this long so the car is centred in the opening before turning
-const unsigned long clear_ms = 250; // TUNE on the real maze
+const unsigned long clear_ms = 250;
 
 // --------- Motors ---------
 const int ENA = 5;
@@ -383,8 +371,6 @@ Trigger opposite (Trigger t) {
 const float gap = wall + 10;
 const int open_need = 4;
 
-// Drives straight with gyro heading hold, and re-centres between the side walls when the car is
-// angled (one side much closer and still getting closer). Returns what stopped it.
 Trigger driveStraight(int baseSpeed, Side watch = side_right, bool keepHeading = false, int skip = 0) {
   if(!keepHeading) yaw = 0;
   lastMicros = micros();
@@ -403,9 +389,6 @@ Trigger driveStraight(int baseSpeed, Side watch = side_right, bool keepHeading =
   while(true) {
     if (!updateYaw()) { Serial.println("MPU read failed"); continue; }
 
-    // ---- Read one side this loop ----
-    // While an opening still has to be skipped, read the watched side every loop so the thin wall
-    // between two openings isn't missed. Otherwise alternate sides.
     bool skipPending = (watch != side_none) && (skipped < skip);
     bool freshRight;
     if (skipPending) { freshRight = (watch == side_right); }
@@ -413,7 +396,6 @@ Trigger driveStraight(int baseSpeed, Side watch = side_right, bool keepHeading =
     if (freshRight) { prevRight = rightD; rightD = readRight(); }
     else            { prevLeft  = leftD;  leftD  = readLeft();  }
 
-    // ---- Centring check (only when there's a wall on both sides) ----
     bool corridor = (rightD < corridor_max) && (leftD < corridor_max);
     float diff = rightD - leftD;   // negative = right wall closer, positive = left wall closer
 
@@ -434,7 +416,6 @@ Trigger driveStraight(int baseSpeed, Side watch = side_right, bool keepHeading =
     // ---- Steering ----
     int corr = 0;
     if (correcting) {
-      // Steer away from the closer wall; the gyro is ignored here since its heading is the wrong one
       float c = centre_kp * diff + centre_kd * (diff - prevDiff);
       corr = constrain((int)c, -max_corr, max_corr);
     } else if(fabs(yaw) > heading_tol) {
@@ -449,9 +430,6 @@ Trigger driveStraight(int baseSpeed, Side watch = side_right, bool keepHeading =
 
     if (readFront() <= wall) {stop(); return trig_front;}
 
-    // ---- Gap detection on the watched side ----
-    // Only uses a fresh reading of that side, and is paused while centring (an angled car reads
-    // a longer side distance, which looked like a gap before)
     if(watch != side_none && !correcting) {
       bool fresh = (watch == side_right) ? freshRight : !freshRight;
       if (fresh) {
@@ -459,7 +437,6 @@ Trigger driveStraight(int baseSpeed, Side watch = side_right, bool keepHeading =
         if (r <= gap) { armed = true; openCount = 0; }
         else if (armed && ++openCount >= open_need ) {
           if (skipped < skip) {
-            // Not this one: keep driving, and wait to see the wall again before counting the next opening
             skipped++;
             armed = false;
             openCount = 0;
@@ -473,8 +450,7 @@ Trigger driveStraight(int baseSpeed, Side watch = side_right, bool keepHeading =
   }
 }
 
-// Drives straight (with heading hold) for a set time, so the car moves into a side opening before turning.
-// Stops early if a wall shows up in front.
+
 void driveFor(int baseSpeed, unsigned long ms) {
   yaw = 0;
   lastMicros = micros();
@@ -730,9 +706,6 @@ void lowerLevel() {
   stages++;
 }
 
-// Drives until the trigger for this turn, then does it.
-// watch = side_none: front wall only. Otherwise: gap on that side (after skipping 'skip' openings),
-// with the front wall as a fallback.
 void takeTurn(TurnType next, Side watch, int skip) {
   Trigger t = driveStraight(avg_speed, watch, false, skip);
   delay(150);
