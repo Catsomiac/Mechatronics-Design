@@ -1,0 +1,28 @@
+#include <Servo.h>
+
+Servo myServo;  // Create a servo object
+int pos = 40;    // Variable to store the servo position
+bool pickup = false;
+
+void setup() {
+  Serial.begin(9600);
+  myServo.attach(3);  // Attaches the servo on digital pin 9
+  myServo.write(pos)
+}
+
+void deploy() {
+  for (pos = 40; pos <= 180; pos += 1) {
+    myServo.write(pos);
+    Serial.println(pos);
+    delay(15);  // Wait 15ms for the servo to reach the position
+  }
+
+  if (pickup) { // claw closed}
+  else //claw open
+
+  //retraction
+  for (pos = 180; pos >= 40; pos -= 1) {
+    myServo.write(pos);
+    delay(15);
+  }
+}
