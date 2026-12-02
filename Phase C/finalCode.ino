@@ -1,8 +1,27 @@
 #include <Wire.h>
 #include <DueFlashStorage.h>
 #include "Adafruit_VL53L0X.h"
+#include <Servo.h>
 
 DueFlashStorage flashStorage;
+
+Servo myArm;
+Servo myClaw;
+int pos = 40;
+bool pickup = false;   // false = next deploy drops, true = next deploy picks up
+
+// ----------- Servo settings (TUNE: set to your hardware) ----------
+const int arm_pin     = 3;
+const int claw_pin    = 13;
+const int claw_open   = 90;
+const int claw_closed = 20;
+const int arm_up       = 40; 
+const int arm_floor    = 180;
+
+// ------------- Enums (kept at the top so Arduino's auto-prototypes can see them) ----------
+enum Trigger {trig_front, trig_right, trig_left};
+enum Side {side_right, side_left, side_none};
+enum TurnType {turn_right, turn_left, turn_around};
 
 // ==================================
 // ----------- Front Sensor ----------
@@ -12,12 +31,12 @@ Adafruit_VL53L0X fronts = Adafruit_VL53L0X();
 VL53L0X_RangingMeasurementData_t measureFront;
 // ------------ Left Sensor ----------
 #define left_address 0x31
-#define left_pin 15
+#define left_pin 50
 Adafruit_VL53L0X lefts = Adafruit_VL53L0X();
 VL53L0X_RangingMeasurementData_t measureLeft;
 // ------------ Right Sensor ----------
 #define right_address 0x32
-#define right_pin 16
+#define right_pin 33
 Adafruit_VL53L0X rights = Adafruit_VL53L0X();
 VL53L0X_RangingMeasurementData_t measureRight;
 
@@ -38,16 +57,23 @@ float gX_bias = 0, gY_bias = 0, gZ_bias = 0;
 const float target_Angle = 90.0;
 const float angle_tol = 2.0;
 const float break_lead = 9.0; // stop this many degrees early to allow for coasting
-const float tilt_limit = 5.0;
+const float tilt_limit = 2.0;
 const unsigned long settle_ms = 200;
 const float yaw_deadBand = 0.2;
-const unsigned long pulse_max = 60;
+const unsigned long pulse_max = 60; //ms
 const unsigned long turn_timeOut = 2500;
 
 // ------------ Heading hold (driving straight) ----------
 const float heading_tol = 0.5; // degrees of drift allowed before correcting
 const float heading_kp = 8.0; // PWM added/removed per degree beyond tolerance
-const int max_corr = 160; //max PWM difference between the two sides
+const int max_corr = 60; //max PWM difference between the two sides
+
+// ------------ Centring between side walls ----------
+const float corridor_max = 30.0; // play around to get right value
+const float centre_start = 4.0;  // start correcting when one side is this much closer (cm) AND still closing in
+const float centre_stop  = 1.5;  // stop correcting once both sides are within this (cm)
+const float centre_kp    = 6.0;  // PWM per cm of offset
+const float centre_kd    = 20.0; // PWM per cm of change between readings (damps zig-zagging)
 
 float yaw = 0;
 bool tiltDetected = false;
@@ -55,6 +81,17 @@ unsigned long lastMicros = 0;
 
 // --------- Maze -----------
 bool mazeIn = false;
+
+const int maze_turns = 5;
+TurnType Turn[maze_turns] = {turn_right, turn_right, turn_around, turn_left, turn_around};
+int      Skip[maze_turns] = {0,          1,          0,           1,         0};
+
+const int return_turns = 3;
+TurnType Return[return_turns]      = {turn_right, turn_right, turn_left};
+Side     ReturnWatch[return_turns] = {side_none,  side_right, side_none};
+
+const unsigned long clear_ms = 250;
+
 // --------- Motors ---------
 const int ENA = 5;
 const int ENB = 6;
@@ -64,8 +101,9 @@ const int IN3 = 9;
 const int IN4 = 11;
 
 const int avg_speed = 150;
-const int turn_speed = 120;
-const int corr_speed = 90;
+const int turn_speed = 200;
+const int corr_speed = 160;
+
 
 // ---------- Flash log ----------
 const uint8_t  log_magic = 0xA5;
@@ -86,6 +124,10 @@ struct TurnLog {
 };
 
 TurnLog turnLog;
+
+// Sections
+int stages = 0; //Terrain = 0, Ramp = 1, maze = 2, Return = 3
+bool turnedAr = false;
 
 // ===========================================
 // Motor functions
@@ -114,8 +156,17 @@ void spin(bool turnRight, int speed) {
     }
 }
 
-void left() { spin(false, turn_speed); }
-void right() { spin(true, turn_speed); }
+void pivot(bool turnRight, int speed) {
+  analogWrite(ENA, speed); analogWrite(ENB, speed);
+    if (turnRight) {
+          // RIGHT                     LEFT
+      digitalWrite(IN1, LOW);   digitalWrite(IN4, LOW); // Counter Clockwise
+      digitalWrite(IN2, LOW);   digitalWrite(IN3, HIGH); // Clockwise
+    } else {
+      digitalWrite(IN1, LOW);   digitalWrite(IN4, LOW); // Counter Clockwise
+      digitalWrite(IN2, HIGH);   digitalWrite(IN3, LOW); // Clockwise
+    }
+}
 
 void stop() {
   analogWrite(ENA, LOW);  analogWrite(ENB, LOW);
@@ -196,6 +247,8 @@ bool updateYaw() {
   float gx_dps = (gyroX - gX_bias) / gyro_scale;
   float gy_dps = (gyroY - gY_bias) / gyro_scale;
   float gz_dps = (gyroZ - gZ_bias) / gyro_scale;
+
+  updateTerrain(gx_dps, gy_dps);
 
   if (fabs(gx_dps) > tilt_limit || fabs(gy_dps) > tilt_limit) { 
     tiltDetected = true;
@@ -281,7 +334,6 @@ void printout() {
     Serial.print(" | Mean absolute error: "); Serial.print(errSum / saved.count, 1);
     Serial.println(" deg");
   }
-  Serial.print("Front: "); Serial.println(readFront());
   Serial.println("==========================");
 }
 // --------- Sensor Reading --------------
@@ -292,68 +344,148 @@ float readFront() {
   if (measureFront.RangeStatus == 4) return 999;
   return measureFront.RangeMilliMeter / 10.0;
 }
+
 float readRight() {
   rights.rangingTest(&measureRight, false);
   if (measureRight.RangeStatus == 4) return 999;
 
   return measureRight.RangeMilliMeter / 10.0;
 }
+
 float readLeft() {
-  fronts.rangingTest(&measureLeft, false);
+  lefts.rangingTest(&measureLeft, false);
   if (measureLeft.RangeStatus == 4) return 999;
 
   return measureLeft.RangeMilliMeter / 10.0;
 }
 
+
 // ------------- Forward driving ------------------
-void driveStraight(int baseSpeed, bool keepHeading = false) {
+Trigger Signals[6];
+
+Trigger opposite (Trigger t) {
+  return (t == trig_right) ? trig_left : trig_right;
+}
+
+
+const float gap = wall + 10;
+const int open_need = 4;
+
+Trigger driveStraight(int baseSpeed, Side watch = side_right, bool keepHeading = false, int skip = 0) {
   if(!keepHeading) yaw = 0;
   lastMicros = micros();
-  unsigned long lastPrint = 0;
   bool correcting = false;
+  bool armed = false;
+  int openCount = 0;
+  int skipped = 0;   // openings already driven past
 
-  while(readFront() > wall) {
+  // Side readings: one side is read per loop (alternating) so the loop stays as fast as before
+  float rightD = readRight();
+  float leftD  = readLeft();
+  float prevRight = rightD, prevLeft = leftD;
+  float prevDiff = rightD - leftD;
+  bool readRightNext = true;
+
+  while(true) {
     if (!updateYaw()) { Serial.println("MPU read failed"); continue; }
-    
+
+    bool skipPending = (watch != side_none) && (skipped < skip);
+    bool freshRight;
+    if (skipPending) { freshRight = (watch == side_right); }
+    else             { freshRight = readRightNext; readRightNext = !readRightNext; }
+    if (freshRight) { prevRight = rightD; rightD = readRight(); }
+    else            { prevLeft  = leftD;  leftD  = readLeft();  }
+
+    bool corridor = (rightD < corridor_max) && (leftD < corridor_max);
+    float diff = rightD - leftD;   // negative = right wall closer, positive = left wall closer
+
+    if (skipPending) {
+      if (correcting) { correcting = false; yaw = 0; }   // other side is stale here, so no centring
+    } else if (!corridor) {
+      if (correcting) { correcting = false; yaw = 0; }   // lost a wall: hold current heading
+    } else if (!correcting) {
+      bool rightCloser = diff < 0;
+      bool closing = rightCloser ? (freshRight && rightD < prevRight)
+                                 : (!freshRight && leftD < prevLeft);
+      if (fabs(diff) > centre_start && closing) correcting = true;
+    } else if (fabs(diff) < centre_stop) {
+      correcting = false;
+      yaw = 0;            // centred: lock this heading in for the gyro
+    }
+
+    // ---- Steering ----
+    int corr = 0;
+    if (correcting) {
+      float c = centre_kp * diff + centre_kd * (diff - prevDiff);
+      corr = constrain((int)c, -max_corr, max_corr);
+    } else if(fabs(yaw) > heading_tol) {
+      float excess = (yaw > 0)? yaw - heading_tol : yaw + heading_tol;
+      corr = constrain((int)(heading_kp*excess), -max_corr, max_corr);
+    }
+    prevDiff = diff;
+
+    int leftSpeed = constrain(baseSpeed + corr, 0, 255);
+    int rightSpeed = constrain(baseSpeed - corr, 0, 255);
+    forward(leftSpeed, rightSpeed);
+
+    if (readFront() <= wall) {stop(); return trig_front;}
+
+    if(watch != side_none && !correcting) {
+      bool fresh = (watch == side_right) ? freshRight : !freshRight;
+      if (fresh) {
+        float r = (watch == side_right) ? rightD : leftD;
+        if (r <= gap) { armed = true; openCount = 0; }
+        else if (armed && ++openCount >= open_need ) {
+          if (skipped < skip) {
+            skipped++;
+            armed = false;
+            openCount = 0;
+          } else {
+            stop();
+            return (watch == side_right) ? trig_right : trig_left;
+          }
+        }
+      }
+    }
+  }
+}
+
+
+void driveFor(int baseSpeed, unsigned long ms) {
+  yaw = 0;
+  lastMicros = micros();
+  unsigned long start = millis();
+
+  while (millis() - start < ms) {
+    if (!updateYaw()) continue;
 
     int corr = 0;
     if(fabs(yaw) > heading_tol) {
       float excess = (yaw > 0)? yaw - heading_tol : yaw + heading_tol;
       corr = constrain((int)(heading_kp*excess), -max_corr, max_corr);
     }
+    forward(constrain(baseSpeed + corr, 0, 255), constrain(baseSpeed - corr, 0, 255));
 
-    int leftSpeed = constrain(baseSpeed + corr, 0, 255);
-    int rightSpeed = constrain(baseSpeed - corr, 0, 255);
-    forward(leftSpeed, rightSpeed);
-
-    bool nowCorrecting = (corr !=0);
-    if (nowCorrecting != correcting) {
-      correcting = nowCorrecting;
-      if(correcting) {
-        Serial.print("~~ Off course by "); Serial.print(yaw, 1);
-        Serial.println(" deg, correcting");
-      } else {
-        Serial.println("~~ Back on course");
-      }
-    }
-    
+    if (readFront() <= wall) break;
   }
-
+  stop();
 }
 
 float turnProgress(bool turnRight) {
   return turnRight ? -yaw : yaw;
 }
 
-void turnByGyro(bool turnRight, const char* label) {
+
+void turnByGyro(bool turnRight, const char* label, int degree) {
   yaw = 0;
   tiltDetected = false;
   lastMicros = micros();
   unsigned long start = millis();
   bool timedOut = false;
 
-  spin(turnRight, turn_speed);
-  while (turnProgress(turnRight) < target_Angle - break_lead) {
+  if(stages == 2 && !turnedAr) {spin(turnRight, turn_speed); }
+  else spin(turnRight, turn_speed);
+  while (turnProgress(turnRight) < degree - break_lead) {
     if (millis() - start > turn_timeOut) { timedOut = true; break; }
     updateYaw();
   }
@@ -363,7 +495,7 @@ void turnByGyro(bool turnRight, const char* label) {
   // Phase 2: small nudges until within tolerance
   int attempts = 0;
   while (!timedOut && attempts < max_corr) {
-    float err = target_Angle - turnProgress(turnRight);   // + = undershot, - = overshot
+    float err = degree - turnProgress(turnRight);   // + = undershot, - = overshot
     if (fabs(err) <= angle_tol) break;
     attempts++;
 
@@ -373,7 +505,7 @@ void turnByGyro(bool turnRight, const char* label) {
     unsigned long pulseStart = millis();
     while (millis() - pulseStart < pulse_max) {
       updateYaw();
-      float e = target_Angle - turnProgress(turnRight);
+      float e = degree - turnProgress(turnRight);
       if (fabs(e) <= angle_tol || e * err < 0) break;  // in tolerance or crossed target
     }
     stop();
@@ -382,20 +514,28 @@ void turnByGyro(bool turnRight, const char* label) {
 
   uint32_t duration = millis() - start;
   float measured = turnProgress(turnRight);
-  bool ok = fabs(measured - target_Angle) <= angle_tol;
+  bool ok = fabs(measured - degree) <= angle_tol;
 
 
   logTurn(measured, duration, turnRight, timedOut);
   yaw = 0;
 }
 
-void turnRight() { turnByGyro(true,  "RIGHT"); }
-void turnLeft()  { turnByGyro(false, "LEFT");  }
+void turnRight() { turnedAr = false; turnByGyro(true,  "RIGHT", target_Angle); }
+void turnLeft()  { turnedAr = false; turnByGyro(false, "LEFT", target_Angle);  }
 
 void turnAround() {
-  turnByGyro(false, "AROUND (1/2)");
-  delay(200);
-  turnByGyro(false, "AROUND (2/2)");
+  turnedAr = true;
+  turnByGyro(false, "AROUND (1/2)", 180);
+}
+
+// Runs one entry from a turn array
+void doTurn(TurnType t) {
+  switch (t) {
+    case turn_right:  turnRight();  break;
+    case turn_left:   turnLeft();   break;
+    case turn_around: turnAround(); break;
+  }
 }
 
 bool sensorcheck(uint8_t pin, uint8_t address, Adafruit_VL53L0X &tof) {
@@ -431,6 +571,11 @@ void setup() {
   Wire.begin();
   delay(1500);
 
+  myArm.attach(arm_pin);
+  myClaw.attach(claw_pin);
+  myArm.write(arm_up);          // arm up (matches deploy's resting position)
+  myClaw.write(claw_closed);    // holding the package at the start
+
   // ----- Motor pins ----
   pinMode(ENA, OUTPUT);
   pinMode(ENB, OUTPUT);
@@ -449,7 +594,9 @@ void setup() {
   printout();
   clearLog();
 
-  if (!sensorcheck(front_pin, front_address, fronts)) { Serial.print("Can't find"); while(1); }
+  if (!sensorcheck(front_pin, front_address, fronts)) { Serial.print("Can't find"); }
+  sensorcheck(right_pin, right_address, rights);
+  sensorcheck(left_pin, left_address, lefts);   // needed now: the maze watches the left side for turn_left
 
   if (initMPU() == 0) {
     Serial.println("MPU-6050 connected successfully!");
@@ -461,10 +608,179 @@ void setup() {
   calibrateMPU();   // after the filter/range are set
   Serial.println("Done Calibrating");
   lastMicros = micros();
-  // sensorcheck(left_pin, left_address, lefts);
-  // sensorcheck(right_pin, right_address, rights);
+  
 }
 
+void deploy() {
+  for (pos = arm_up; pos <= arm_floor; pos += 1) {
+    myArm.write(pos);
+    delay(15);
+  }
+  delay(300);
+
+  if(pickup) { myClaw.write(claw_closed); } //claw close
+  else { myClaw.write(claw_open); }         // claw open
+  delay(500);
+
+  for (pos = arm_floor; pos >= arm_up; pos -= 1) {
+    myArm.write(pos);
+    delay(15);
+  }
+}
+
+void step1() {
+  driveStraight(avg_speed);
+  unsigned long start = millis();
+
+  while (millis() - start < 3000) {
+    if (readMPU()) {
+      float tempC = (tempRaw / 340.0) + 36.53;
+
+      Serial.print("Accel (X,Y,Z): ");
+      Serial.print(accelX); Serial.print(", ");
+      Serial.print(accelY); Serial.print(", ");
+      Serial.print(accelZ);
+
+      Serial.print(" | Gyro (X,Y,Z): ");
+      Serial.print(gyroX); Serial.print(", ");
+      Serial.print(gyroY); Serial.print(", ");
+      Serial.print(gyroZ);
+
+      Serial.print(" | Temp: ");
+      Serial.print(tempC); Serial.println(" C");
+    }
+    delay(250);
+  }
+}
+
+const float terrain_on   = 4.0;     // °/s smoothed: above this = terrain
+const float terrain_off  = 2.0;     // °/s smoothed: below this = calm
+const unsigned long calm_ms = 1000; // must stay calm this long
+
+float shake = 0;
+bool  onTerrain = true;          // fail-safe: assume terrain until proven flat
+bool  sawTerrain = false;        // latch: exit only after real terrain was seen
+unsigned long calmSince = 0;
+
+void updateTerrain(float gx_dps, float gy_dps) {
+  float m = (fabs(gx_dps) + fabs(gy_dps)) * 0.5;
+  shake += 0.1 * (m - shake);                       // low-pass
+
+  if (shake > terrain_on) {
+    onTerrain = true; sawTerrain = true; calmSince = millis();
+  } else if (shake < terrain_off) {
+    if (onTerrain && millis() - calmSince > calm_ms) onTerrain = false;
+  } else {
+    calmSince = millis();                           // in the grey zone, restart the timer
+  }
+}
+
+void terrainGround() {
+  stages = 0;
+  while (true) {
+    Trigger t = driveStraight(avg_speed);
+
+    if(t == trig_front) {
+      delay(150);
+      turnRight();
+      delay(150);
+    }
+
+    if (sawTerrain && !onTerrain) { stages++; break;}
+  }
+}
+
+// Lower level: drive to the front wall and turn right, twice, then hand over to the maze
+int steps = 0;
+void lowerLevel() {
+  stages = 1;
+  while (steps < 3) {
+    Trigger t = driveStraight(avg_speed, side_none);   // only the front wall triggers a turn here
+    if(t == trig_front) {
+      delay(150);
+      turnRight();
+      delay(150);
+      steps++;
+    }
+  }
+  stages++;
+}
+
+void takeTurn(TurnType next, Side watch, int skip) {
+  Trigger t = driveStraight(avg_speed, watch, false, skip);
+  delay(150);
+
+  if (next == turn_around) {
+    deploy();            // 1st time drops (pickup = false), 2nd time picks up (pickup = true)
+    pickup = !pickup;
+    delay(150);
+  } else if (t != trig_front) {
+    driveFor(avg_speed, clear_ms);   // side opening seen: move into it before turning
+    delay(150);
+  }
+
+  doTurn(next);
+  delay(150);
+}
+
+void maze() {
+  stages = 2;
+
+  // ---- Forward path: follow Turn[] ----
+  for (int i = 0; i < maze_turns; i++) {
+    // Watch the side the next turn goes to; turn-arounds wait for the front wall
+    Side watch = (Turn[i] == turn_right) ? side_right :
+                 (Turn[i] == turn_left)  ? side_left  : side_none;
+    takeTurn(Turn[i], watch, Skip[i]);
+  }
+
+  // ---- After the pickup: follow Return[] ----
+  for (int i = 0; i < return_turns; i++) {
+    takeTurn(Return[i], ReturnWatch[i], 0);
+  }
+
+  stop();
+  saveLog();
+  stages = 3;
+}
+
+void returning() {
+  stages = 3;
+  while (steps > 0) {
+    Trigger t = driveStraight(avg_speed, side_none);   // only the front wall triggers a turn here
+    if(t == trig_front && steps != 1) {
+      delay(150);
+      turnLeft();
+      delay(150);
+      steps--;
+    } else if (steps == 1) {
+      driveStraight(avg_speed, side_none);
+      delay(150);
+      backward();
+      delay(750);
+      stop();
+      deploy();
+      steps--;
+      stages++;
+    }
+  }
+}
 void loop() {
-  
+  switch(stages) {
+    case 0:
+      terrainGround();
+      break;
+    case 1:
+      lowerLevel();
+      break;
+    case 2:
+      maze();
+      break;
+    case 3:
+      returning();
+      break;
+    default:
+      stop();
+      break;
+  }
 }
