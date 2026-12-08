@@ -12,36 +12,39 @@ bool pickup = false;   // false = next deploy drops, true = next deploy picks up
 
 // ----------- Servo settings (TUNE: set to your hardware) ----------
 const int arm_pin     = 3;
-const int claw_pin    = 13;
-const int claw_open   = 90;
-const int claw_closed = 20;
-const int arm_up       = 40; 
-const int arm_floor    = 180;
+const int claw_pin    = 13;    // PLACEHOLDER: set to the pin your claw servo is wired to
+const int claw_open   = 110;   // PLACEHOLDER: claw open angle
+const int claw_closed = 20;   // PLACEHOLDER: claw closed angle
+const int arm_up       = 40;  // resting position
+const int arm_floor    = 180; // lowest arm position (passes the 3 cm platform height on the way down)
 
 // ------------- Enums (kept at the top so Arduino's auto-prototypes can see them) ----------
 enum Trigger {trig_front, trig_right, trig_left};
 enum Side {side_right, side_left, side_none};
 enum TurnType {turn_right, turn_left, turn_around};
 
+const int trigPin = A5;
+const int echoPin = A4;
+
+long duration;
+float rightSensor;
+
 // ==================================
 // ----------- Front Sensor ----------
-#define front_address 0x30
-#define front_pin 22
+#define front_address 0x34
+#define front_pin 23
 Adafruit_VL53L0X fronts = Adafruit_VL53L0X();
 VL53L0X_RangingMeasurementData_t measureFront;
 // ------------ Left Sensor ----------
-#define left_address 0x31
-#define left_pin 50
+#define left_address 0x33
+#define left_pin 27
 Adafruit_VL53L0X lefts = Adafruit_VL53L0X();
 VL53L0X_RangingMeasurementData_t measureLeft;
-// ------------ Right Sensor ----------
-#define right_address 0x32
-#define right_pin 33
-Adafruit_VL53L0X rights = Adafruit_VL53L0X();
-VL53L0X_RangingMeasurementData_t measureRight;
+
+
 
 // --------- Triggers ----------
-const float wall = 15.0; // cm
+const float wall = 20.0; // cm
 
 // ---------- MPU-6050 ----------
 const int MPU_address = 0x68;
@@ -69,11 +72,11 @@ const float heading_kp = 8.0; // PWM added/removed per degree beyond tolerance
 const int max_corr = 60; //max PWM difference between the two sides
 
 // ------------ Centring between side walls ----------
-const float corridor_max = 30.0; // play around to get right value
+const float corridor_max = 30.0; // PLACEHOLDER: both sides must read below this (cm) to count as a corridor
 const float centre_start = 4.0;  // start correcting when one side is this much closer (cm) AND still closing in
 const float centre_stop  = 1.5;  // stop correcting once both sides are within this (cm)
 const float centre_kp    = 6.0;  // PWM per cm of offset
-const float centre_kd    = 20.0; // PWM per cm of change between readings (damps zig-zagging)
+const float centre_kd    = 60.0; // PWM per cm of change between readings (damps zig-zagging)
 
 float yaw = 0;
 bool tiltDetected = false;
@@ -82,15 +85,27 @@ unsigned long lastMicros = 0;
 // --------- Maze -----------
 bool mazeIn = false;
 
+// Forward path through the maze. The 1st turn_around drops the package, the 2nd picks one up.
+//  0  turn_right   right gap: bottom entrance of the maze
+//  1  turn_right   skip the 1st right pocket, take the 2nd (drop-off pocket)
+//  2  turn_around  front wall: drop the package
+//  3  turn_left    drive straight across the entrance corridor (skip that left opening),
+//                  turn left into the retrieval pocket
+//  4  turn_around  front: pick up the package
 const int maze_turns = 5;
 TurnType Turn[maze_turns] = {turn_right, turn_right, turn_around, turn_left, turn_around};
 int      Skip[maze_turns] = {0,          1,          0,           1,         0};
 
+// Path out of the maze after the pickup
+//  0  turn_right  front wall at the top of the retrieval pocket's row
+//  1  turn_right  right gap: back down the entrance corridor
+//  2  turn_left   front wall outside the maze entrance, then head back toward the ramp
 const int return_turns = 3;
 TurnType Return[return_turns]      = {turn_right, turn_right, turn_left};
 Side     ReturnWatch[return_turns] = {side_none,  side_right, side_none};
 
-const unsigned long clear_ms = 250;
+// After a side opening is detected, drive this long so the car is centred in the opening before turning
+const unsigned long clear_ms = 250; // TUNE on the real maze
 
 // --------- Motors ---------
 const int ENA = 5;
@@ -346,10 +361,19 @@ float readFront() {
 }
 
 float readRight() {
-  rights.rangingTest(&measureRight, false);
-  if (measureRight.RangeStatus == 4) return 999;
+  digitalWrite(trigPin, LOW);
+  delayMicroseconds(2);
 
-  return measureRight.RangeMilliMeter / 10.0;
+  digitalWrite(trigPin, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(trigPin, LOW);
+  
+
+  duration = pulseIn(echoPin, HIGH, 30000);
+  
+  rightSensor = (duration * 0.0343) / 2;
+
+  return rightSensor;
 }
 
 float readLeft() {
@@ -371,6 +395,8 @@ Trigger opposite (Trigger t) {
 const float gap = wall + 10;
 const int open_need = 4;
 
+// Drives straight with gyro heading hold, and re-centres between the side walls when the car is
+// angled (one side much closer and still getting closer). Returns what stopped it.
 Trigger driveStraight(int baseSpeed, Side watch = side_right, bool keepHeading = false, int skip = 0) {
   if(!keepHeading) yaw = 0;
   lastMicros = micros();
@@ -389,13 +415,17 @@ Trigger driveStraight(int baseSpeed, Side watch = side_right, bool keepHeading =
   while(true) {
     if (!updateYaw()) { Serial.println("MPU read failed"); continue; }
 
+    // ---- Read one side this loop ----
+    // While an opening still has to be skipped, read the watched side every loop so the thin wall
+    // between two openings isn't missed. Otherwise alternate sides.
     bool skipPending = (watch != side_none) && (skipped < skip);
     bool freshRight;
     if (skipPending) { freshRight = (watch == side_right); }
     else             { freshRight = readRightNext; readRightNext = !readRightNext; }
-    if (freshRight) { prevRight = rightD; rightD = readRight(); }
+    if (freshRight) { } //prevRight = rightD; rightD = readRight(); }
     else            { prevLeft  = leftD;  leftD  = readLeft();  }
 
+    // ---- Centring check (only when there's a wall on both sides) ----
     bool corridor = (rightD < corridor_max) && (leftD < corridor_max);
     float diff = rightD - leftD;   // negative = right wall closer, positive = left wall closer
 
@@ -416,6 +446,7 @@ Trigger driveStraight(int baseSpeed, Side watch = side_right, bool keepHeading =
     // ---- Steering ----
     int corr = 0;
     if (correcting) {
+      // Steer away from the closer wall; the gyro is ignored here since its heading is the wrong one
       float c = centre_kp * diff + centre_kd * (diff - prevDiff);
       corr = constrain((int)c, -max_corr, max_corr);
     } else if(fabs(yaw) > heading_tol) {
@@ -430,6 +461,9 @@ Trigger driveStraight(int baseSpeed, Side watch = side_right, bool keepHeading =
 
     if (readFront() <= wall) {stop(); return trig_front;}
 
+    // ---- Gap detection on the watched side ----
+    // Only uses a fresh reading of that side, and is paused while centring (an angled car reads
+    // a longer side distance, which looked like a gap before)
     if(watch != side_none && !correcting) {
       bool fresh = (watch == side_right) ? freshRight : !freshRight;
       if (fresh) {
@@ -437,6 +471,7 @@ Trigger driveStraight(int baseSpeed, Side watch = side_right, bool keepHeading =
         if (r <= gap) { armed = true; openCount = 0; }
         else if (armed && ++openCount >= open_need ) {
           if (skipped < skip) {
+            // Not this one: keep driving, and wait to see the wall again before counting the next opening
             skipped++;
             armed = false;
             openCount = 0;
@@ -450,7 +485,8 @@ Trigger driveStraight(int baseSpeed, Side watch = side_right, bool keepHeading =
   }
 }
 
-
+// Drives straight (with heading hold) for a set time, so the car moves into a side opening before turning.
+// Stops early if a wall shows up in front.
 void driveFor(int baseSpeed, unsigned long ms) {
   yaw = 0;
   lastMicros = micros();
@@ -570,11 +606,13 @@ void setup() {
   if(digitalRead(SDA) == 0 || digitalRead(SCL) == 0) i2cRecover();
   Wire.begin();
   delay(1500);
+   pinMode(trigPin, OUTPUT);
+  pinMode(echoPin, INPUT);
 
   myArm.attach(arm_pin);
   myClaw.attach(claw_pin);
   myArm.write(arm_up);          // arm up (matches deploy's resting position)
-  myClaw.write(claw_closed);    // holding the package at the start
+  myClaw.write(claw_open);    // holding the package at the start
 
   // ----- Motor pins ----
   pinMode(ENA, OUTPUT);
@@ -585,18 +623,20 @@ void setup() {
   pinMode(IN4, OUTPUT);
   stop();
 
+  
+
   // ------ Sensor pins -----
-  pinMode(front_pin, OUTPUT); pinMode(left_pin, OUTPUT); pinMode(right_pin, OUTPUT);
-  digitalWrite(front_pin, LOW); digitalWrite(left_pin, LOW); digitalWrite(right_pin, LOW);
+  pinMode(front_pin, OUTPUT); pinMode(left_pin, OUTPUT);
+  digitalWrite(front_pin, LOW); digitalWrite(left_pin, LOW);
   delay(10);
 
   Serial.println("---- PREVIOUS DEMO ----");
   printout();
   clearLog();
 
-  if (!sensorcheck(front_pin, front_address, fronts)) { Serial.print("Can't find"); }
-  sensorcheck(right_pin, right_address, rights);
-  sensorcheck(left_pin, left_address, lefts);   // needed now: the maze watches the left side for turn_left
+  sensorcheck(front_pin, front_address, fronts);
+  sensorcheck(left_pin, left_address, lefts);
+  
 
   if (initMPU() == 0) {
     Serial.println("MPU-6050 connected successfully!");
@@ -608,7 +648,7 @@ void setup() {
   calibrateMPU();   // after the filter/range are set
   Serial.println("Done Calibrating");
   lastMicros = micros();
-  
+  myClaw.write(claw_closed);
 }
 
 void deploy() {
@@ -628,30 +668,6 @@ void deploy() {
   }
 }
 
-void step1() {
-  driveStraight(avg_speed);
-  unsigned long start = millis();
-
-  while (millis() - start < 3000) {
-    if (readMPU()) {
-      float tempC = (tempRaw / 340.0) + 36.53;
-
-      Serial.print("Accel (X,Y,Z): ");
-      Serial.print(accelX); Serial.print(", ");
-      Serial.print(accelY); Serial.print(", ");
-      Serial.print(accelZ);
-
-      Serial.print(" | Gyro (X,Y,Z): ");
-      Serial.print(gyroX); Serial.print(", ");
-      Serial.print(gyroY); Serial.print(", ");
-      Serial.print(gyroZ);
-
-      Serial.print(" | Temp: ");
-      Serial.print(tempC); Serial.println(" C");
-    }
-    delay(250);
-  }
-}
 
 const float terrain_on   = 4.0;     // °/s smoothed: above this = terrain
 const float terrain_off  = 2.0;     // °/s smoothed: below this = calm
@@ -680,6 +696,8 @@ void terrainGround() {
   while (true) {
     Trigger t = driveStraight(avg_speed);
 
+
+
     if(t == trig_front) {
       delay(150);
       turnRight();
@@ -706,6 +724,9 @@ void lowerLevel() {
   stages++;
 }
 
+// Drives until the trigger for this turn, then does it.
+// watch = side_none: front wall only. Otherwise: gap on that side (after skipping 'skip' openings),
+// with the front wall as a fallback.
 void takeTurn(TurnType next, Side watch, int skip) {
   Trigger t = driveStraight(avg_speed, watch, false, skip);
   delay(150);
@@ -715,7 +736,7 @@ void takeTurn(TurnType next, Side watch, int skip) {
     pickup = !pickup;
     delay(150);
   } else if (t != trig_front) {
-    driveFor(avg_speed, clear_ms);   // side opening seen: move into it before turning
+    driveFor(avg_speed - 30, clear_ms);   // side opening seen: move into it before turning
     delay(150);
   }
 
@@ -766,6 +787,7 @@ void returning() {
   }
 }
 void loop() {
+
   switch(stages) {
     case 0:
       terrainGround();
